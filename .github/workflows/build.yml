@@ -1,0 +1,31 @@
+name: Build 3DS game
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -e
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH"
+          ARCH="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft"
+          picasso -o shader.shbin shader.v.pica
+          bin2s shader.shbin > shader_data.s
+          arm-none-eabi-gcc $ARCH -O2 -Wall -D__3DS__ -I$DEVKITPRO/libctru/include \
+            main.c shader_data.s -specs=3dsx.specs -L$DEVKITPRO/libctru/lib \
+            -lcitro3d -lctru -lm -o game.elf
+          smdhtool --create "Bubble Meadow" "Frutiger Aero bubble hunt" "Me" \
+            $DEVKITPRO/libctru/default_icon.png game.smdh
+          3dsxtool game.elf BubbleMeadow.3dsx --smdh=game.smdh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BubbleMeadow
+          path: BubbleMeadow.3dsx

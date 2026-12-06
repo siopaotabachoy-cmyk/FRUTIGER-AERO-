@@ -1,0 +1,346 @@
+name: Build Aero Life 3DS game
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find game files
+        run: |
+          ls -laR . -I .git
+          find_file() {
+            grep -rlF --exclude-dir=.git --exclude-dir=.github "$1" . | head -n 1
+          }
+          M=$(find_file 'static void emoteUpdate')
+          H=$(find_file 'static const float model[MODEL_VERTS]')
+          F=$(find_file 'FURNITURE_DATA_V1')
+          U=$(find_file 'FONT_DATA_V1')
+          K=$(find_file 'MALL_DATA_V1')
+          R=$(find_file 'ROOM_DATA_V1')
+          X=$(find_file 'TOWER_DATA_V1')
+          W=$(find_file 'WALLPAPER_DATA_V1')
+          P=$(find . -iname 'wallpapers*.bin' -not -path './.git/*' | head -n 1)
+          S=$(find . -iname '*song2*.bin' -not -path './.git/*' | head -n 1)
+          B9=$(find . -iname 'wallpaper9.bin' -not -path './.git/*' | head -n 1)
+          if [ -z "$M" ]; then
+            echo "::error::The NEW main.c (with the jump animation and emotes) was not found in the repo. The repo still has the old one. Upload the new main.c, replacing the old file."
+            exit 1
+          fi
+          if [ -z "$H" ]; then
+            echo "::error::model.h was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$F" ]; then
+            echo "::error::furniture.h was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$U" ]; then
+            echo "::error::ui_font.h was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$K" ]; then
+            echo "::error::mall.h was not found anywhere in the repo. Upload it (it holds the green mall building)."
+            exit 1
+          fi
+          if [ -z "$R" ]; then
+            echo "::error::room.h (the Frutiger Aero room interior) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$X" ]; then
+            echo "::error::tower.h (the white and green Aero Tower) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$W" ]; then
+            echo "::error::wallpapers.h (the names and little pictures of the room wallpapers) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$P" ]; then
+            echo "::error::wallpapers.bin (the big wallpaper pictures) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$S" ]; then
+            echo "::error::song2.bin (the second background song) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          if [ -z "$B9" ]; then
+            echo "::error::wallpaper9.bin (the Aero Glass Hall wallpaper picture) was not found anywhere in the repo. Upload it."
+            exit 1
+          fi
+          echo "Using $M, $H, $F, $U, $K, $R, $X, $W, $P and $S"
+          cp "$S" /tmp/song2.bin
+          cp "$B9" /tmp/wallpaper9.bin
+          cp "$M" /tmp/main.c
+          cp "$H" /tmp/model.h
+          cp "$F" /tmp/furniture.h
+          cp "$U" /tmp/ui_font.h
+          cp "$K" /tmp/mall.h
+          cp "$R" /tmp/room.h
+          cp "$X" /tmp/tower.h
+          cp "$W" /tmp/wallpapers.h
+          cp "$P" /tmp/wallpapers.bin
+          rm -rf main.c model.h furniture.h ui_font.h mall.h room.h tower.h wallpapers.h wallpapers.bin song2.bin wallpaper9.bin
+          cp /tmp/main.c /tmp/model.h /tmp/furniture.h /tmp/ui_font.h /tmp/mall.h /tmp/room.h /tmp/tower.h /tmp/wallpapers.h /tmp/wallpapers.bin /tmp/song2.bin /tmp/wallpaper9.bin .
+
+      - name: Install packaging tools
+        run: |
+          set -e
+          apt-get update
+          apt-get install -y build-essential cmake git sox imagemagick
+          git clone --depth 1 --branch makerom-v0.18.3 https://github.com/3DSGuy/Project_CTR.git /tmp/ctr
+          make -C /tmp/ctr/makerom deps
+          make -C /tmp/ctr/makerom
+          cp /tmp/ctr/makerom/bin/makerom /usr/local/bin/
+          git clone --depth 1 https://github.com/carstene1ns/3ds-bannertool.git /tmp/banner
+          cmake -S /tmp/banner -B /tmp/banner/build
+          cmake --build /tmp/banner/build
+          cp "$(find /tmp/banner/build -name bannertool -type f | head -n 1)" /usr/local/bin/
+
+      - name: Write shader
+        run: |
+          cat > shader.v.pica <<'END'
+          .fvec projection[4], modelView[4]
+          .fvec tint
+          .constf consts(0.0, 1.0, 0.0, 0.0)
+
+          .out outpos position
+          .out outclr color
+
+          .alias inpos v0
+          .alias incolor v1
+
+          .proc main
+              mov r0.xyz, inpos
+              mov r0.w, consts.y
+
+              dp4 r1.x, modelView[0], r0
+              dp4 r1.y, modelView[1], r0
+              dp4 r1.z, modelView[2], r0
+              dp4 r1.w, modelView[3], r0
+
+              dp4 outpos.x, projection[0], r1
+              dp4 outpos.y, projection[1], r1
+              dp4 outpos.z, projection[2], r1
+              dp4 outpos.w, projection[3], r1
+
+              mul outclr.xyz, tint, incolor
+              mov outclr.w, tint.w
+              end
+          .end
+          END
+
+      - name: Write wallpaper shader
+        run: |
+          cat > shader_tex.v.pica <<'END'
+          .fvec projection[4], modelView[4]
+          .fvec tint
+          .constf consts(0.0, 1.0, 0.0, 0.0)
+
+          .out outpos position
+          .out outclr color
+          .out outtc texcoord0
+
+          .alias inpos v0
+          .alias incolor v1
+
+          .proc main
+              mov r0.xyz, inpos
+              mov r0.w, consts.y
+
+              dp4 r1.x, modelView[0], r0
+              dp4 r1.y, modelView[1], r0
+              dp4 r1.z, modelView[2], r0
+              dp4 r1.w, modelView[3], r0
+
+              dp4 outpos.x, projection[0], r1
+              dp4 outpos.y, projection[1], r1
+              dp4 outpos.z, projection[2], r1
+              dp4 outpos.w, projection[3], r1
+
+              mul outclr.xyz, tint, incolor
+              mov outclr.w, tint.w
+              mov outtc, incolor
+              end
+          .end
+          END
+
+      - name: Write CIA settings
+        run: |
+          cat > app.rsf <<'END'
+          BasicInfo:
+            Title: AeroLife
+            ProductCode: CTR-P-BUBL
+            Logo: Homebrew
+          TitleInfo:
+            UniqueId: 0xC4E7A
+            Category: Application
+          Option:
+            UseOnSD: true
+            FreeProductCode: true
+            MediaFootPadding: false
+            EnableCrypt: false
+            EnableCompress: true
+          AccessControlInfo:
+            CoreVersion: 2
+            DescVersion: 2
+            ReleaseKernelMajor: "02"
+            ReleaseKernelMinor: "33"
+            UseExtSaveData: false
+            FileSystemAccess:
+              - DirectSdmc
+            IORegisterMapping:
+              - 1ff00000-1ff7ffff
+            MemoryMapping:
+              - 1f000000-1f5fffff:r
+            MemoryType: Application
+            SystemMode: 64MB
+            SystemModeExt: Legacy
+            CpuSpeed: 268MHz
+            EnableL2Cache: false
+            IdealProcessor: 0
+            AffinityMask: 1
+            Priority: 16
+            MaxCpu: 0x9E
+            HandleTableSize: 0x200
+            DisableDebug: false
+            EnableForceDebug: false
+            CanWriteSharedPage: true
+            CanUsePrivilegedPriority: false
+            CanUseNonAlphabetAndNumber: true
+            PermitMainFunctionArgument: true
+            CanShareDeviceMemory: true
+            RunnableOnSleep: false
+            SpecialMemoryArrange: true
+            ServiceAccessControl:
+              - APT:U
+              - ac:u
+              - am:net
+              - boss:U
+              - cam:u
+              - cecd:u
+              - cfg:nor
+              - cfg:u
+              - csnd:SND
+              - dsp::DSP
+              - frd:u
+              - fs:USER
+              - gsp::Gpu
+              - gsp::Lcd
+              - hid:USER
+              - http:C
+              - ir:rst
+              - ir:u
+              - ir:USER
+              - mic:u
+              - ndm:u
+              - news:s
+              - nwm::EXT
+              - nwm::UDS
+              - ptm:sysm
+              - ptm:u
+              - pxi:dev
+              - soc:U
+              - ssl:C
+              - y2r:u
+            SystemCallAccess:
+          END
+          for n in $(seq 1 125); do echo "    Svc$n: $n" >> app.rsf; done
+          cat >> app.rsf <<'END'
+          SystemControlInfo:
+            SaveDataSize: 0KB
+            RemasterVersion: 0
+            StackSize: 0x40000
+            Dependency:
+              ac: 0x0004013000002402
+              am: 0x0004013000001502
+              boss: 0x0004013000003402
+              camera: 0x0004013000001602
+              cecd: 0x0004013000002602
+              cfg: 0x0004013000001702
+              codec: 0x0004013000001802
+              csnd: 0x0004013000002702
+              dlp: 0x0004013000002802
+              dsp: 0x0004013000001a02
+              friends: 0x0004013000003202
+              gpio: 0x0004013000001b02
+              gsp: 0x0004013000001c02
+              hid: 0x0004013000001d02
+              http: 0x0004013000002902
+              i2c: 0x0004013000001e02
+              ir: 0x0004013000003302
+              mcu: 0x0004013000001f02
+              mic: 0x0004013000002002
+              ndm: 0x0004013000002b02
+              news: 0x0004013000003502
+              nim: 0x0004013000002c02
+              nwm: 0x0004013000002d02
+              pdn: 0x0004013000002102
+              ps: 0x0004013000003102
+              ptm: 0x0004013000002202
+              ro: 0x0004013000003702
+              socket: 0x0004013000002e02
+              spi: 0x0004013000002302
+              ssl: 0x0004013000002f02
+          END
+
+      - name: Build
+        run: |
+          set -e
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH"
+          ARCH="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft"
+          picasso -o shader.shbin shader.v.pica
+          bin2s shader.shbin > shader_data.s
+          picasso -o shader_tex.shbin shader_tex.v.pica
+          bin2s shader_tex.shbin > shader_tex_data.s
+          bin2s song2.bin > song2_data.s
+          bin2s wallpapers.bin > wallpapers_data.s
+          bin2s wallpaper9.bin > wallpaper9_data.s
+          arm-none-eabi-gcc $ARCH -O2 -Wall -D__3DS__ -I$DEVKITPRO/libctru/include \
+            main.c shader_data.s shader_tex_data.s song2_data.s wallpapers_data.s wallpaper9_data.s -specs=3dsx.specs -L$DEVKITPRO/libctru/lib \
+            -lcitro3d -lctru -lm -o game.elf
+          smdhtool --create "Aero Life" "A Frutiger Aero life sim" "Me" \
+            $DEVKITPRO/libctru/default_icon.png game.smdh
+          3dsxtool game.elf AeroLife.3dsx --smdh=game.smdh
+          convert -size 256x128 gradient:'#006BED-#8FE01A' banner.png
+          sox -n -r 22050 -c 2 -b 16 silent.wav trim 0 1
+          bannertool makebanner -i banner.png -a silent.wav -o banner.bnr
+          makerom -f cia -o AeroLife.cia -target t -elf game.elf -rsf app.rsf \
+            -icon game.smdh -banner banner.bnr -exefslogo
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AeroLife
+          path: |
+            AeroLife.cia
+            AeroLife.3dsx
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AeroLife
+
+      - name: Make QR code and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ github.run_number }}.${{ github.run_attempt }}
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y qrencode
+          BASE="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          qrencode -s 8 -o qr.png "$BASE/AeroLife.cia"
+          printf 'Scan with FBI (Remote Install, Scan QR Code):\n\n![QR code](%s/qr.png)\n' "$BASE" > notes.md
+          gh release create "$TAG" AeroLife.cia AeroLife.3dsx qr.png \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Aero Life $TAG" --notes-file notes.md

@@ -1,0 +1,903 @@
+// SCHOOL LIFE SIMULATOR - tiny 3DS homebrew (libctru + citro3d), starring Aoi
+// Made by: mhycakes
+//
+// Title screen -> Main menu (Resume / New Game / Load / Mission / Settings / Credits) -> game
+// In game: Circle Pad = walk, L/R + Circle Pad = run, B = jump, START = pause menu
+// D-Pad Up/Down = zoom camera in/out, Y = camera preset (close / normal / far)
+// Free camera: C-stick (New 3DS) / D-Pad Left-Right / drag the touch screen. SELECT = reset camera
+
+#include <3ds.h>
+#include <citro3d.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdbool.h>
+#include "vshader_shbin.h"
+#include "aoi_face_bin.h"   /* data/aoi_face.bin : 256x256 RGBA8, tiled (head + hair) */
+#include "aoi_body_bin.h"   /* data/aoi_body.bin : 256x256 RGBA8, tiled (body + arms) */
+#include "girl.h"
+
+#define CLEAR_COLOR 0x68B0D8FF /* sky/sea blue (RGBA) */
+#define MENU_CLEAR  0xF6D0DEFF /* soft pastel pink (RGBA) */
+
+#define DISPLAY_TRANSFER_FLAGS \
+	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+	GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+	GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+#define PI 3.14159265f
+#define ISLAND_HALF 19.0f
+
+#define TEX_SIZE 256
+#define TEXT_MAX 9000   /* max UI vertices per frame (6 per rectangle) */
+#define STATIC_MAX 9500 /* menu background, built once */
+
+/* one vertex format for everything: position, color, texcoord (8 floats) */
+typedef struct { float x, y, z, r, g, b, u, v; } Vertex;
+
+static Vertex* vbo;
+static int vcount;
+static int vmax;
+
+/* UI vertices live at the end of the shared vbo */
+static Vertex* tbuf;
+static int tcount;
+static int tmax = TEXT_MAX;
+
+typedef enum { ST_TITLE, ST_MENU, ST_HOWTO, ST_CREDITS, ST_SOON, ST_PLAY, ST_PAUSE } State;
+
+/* ---------- tiny box mesh builder (CPU, used for the island, built once) ---------- */
+
+static const int faces[6][4] = {
+	{1, 3, 7, 5}, /* +x */
+	{0, 4, 6, 2}, /* -x */
+	{2, 3, 7, 6}, /* +y (top) */
+	{0, 4, 5, 1}, /* -y */
+	{4, 5, 7, 6}, /* +z */
+	{0, 1, 3, 2}, /* -z */
+};
+static const float shade[6] = {0.85f, 0.70f, 1.00f, 0.50f, 0.90f, 0.75f};
+
+/* Box with local center (cx,cy,cz), size (sx,sy,sz); rotated by yaw around Y,
+   then moved to world origin (ox,oy,oz). Only used for the island now. */
+static void addBox(float ox, float oy, float oz, float yaw,
+                   float cx, float cy, float cz,
+                   float sx, float sy, float sz,
+                   float r, float g, float b)
+{
+	if (vcount + 36 > vmax) return;
+	float c = cosf(yaw), s = sinf(yaw);
+	float px[8], py[8], pz[8];
+
+	for (int i = 0; i < 8; i++) {
+		float lx = cx + ((i & 1) ? sx : -sx) * 0.5f;
+		float ly = cy + ((i & 2) ? sy : -sy) * 0.5f;
+		float lz = cz + ((i & 4) ? sz : -sz) * 0.5f;
+		px[i] = ox + lx * c + lz * s;
+		py[i] = oy + ly;
+		pz[i] = oz - lx * s + lz * c;
+	}
+
+	for (int f = 0; f < 6; f++) {
+		static const int tri[6] = {0, 1, 2, 0, 2, 3};
+		for (int t = 0; t < 6; t++) {
+			int k = faces[f][tri[t]];
+			Vertex* v = &vbo[vcount++];
+			v->x = px[k]; v->y = py[k]; v->z = pz[k];
+			v->r = r * shade[f]; v->g = g * shade[f]; v->b = b * shade[f];
+			v->u = v->v = 0.0f;
+		}
+	}
+}
+
+/* ---------- helpers ---------- */
+
+static float angDiff(float to, float from)
+{
+	float d = to - from;
+	while (d > PI) d -= 2 * PI;
+	while (d < -PI) d += 2 * PI;
+	return d;
+}
+
+static float clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void drawIsland(void)
+{
+	/* brown base so the island has sides */
+	addBox(0, 0, 0, 0, 0, -1.1f, 0, 40, 1.8f, 40, 0.45f, 0.30f, 0.15f);
+	/* checkered green tiles (helps you see movement) */
+	for (int i = 0; i < 8; i++) {
+		for (int j = 0; j < 8; j++) {
+			float x = -17.5f + i * 5.0f;
+			float z = -17.5f + j * 5.0f;
+			bool alt = (i + j) & 1;
+			addBox(0, 0, 0, 0, x, -0.1f, z, 5, 0.2f, 5,
+			       alt ? 0.22f : 0.30f, alt ? 0.62f : 0.72f, alt ? 0.22f : 0.28f);
+		}
+	}
+}
+
+
+/* flat quad on the ground (y = const) */
+static void addFlat(float cx, float y, float cz, float sx, float sz, float r, float g, float b)
+{
+	if (vcount + 6 > vmax) return;
+	const float xs[6] = {-1, 1, 1, -1, 1, -1}, zs[6] = {-1, -1, 1, -1, 1, 1};
+	for (int i = 0; i < 6; i++) {
+		Vertex* v = &vbo[vcount++];
+		v->x = cx + xs[i] * sx * 0.5f; v->y = y; v->z = cz + zs[i] * sz * 0.5f;
+		v->r = r; v->g = g; v->b = b; v->u = v->v = 0.0f;
+	}
+}
+
+/* flat quad on a wall facing +z */
+static void addWall(float cx, float cy, float z, float sx, float sy, float r, float g, float b)
+{
+	if (vcount + 6 > vmax) return;
+	const float xs[6] = {-1, 1, 1, -1, 1, -1}, ys[6] = {-1, -1, 1, -1, 1, 1};
+	for (int i = 0; i < 6; i++) {
+		Vertex* v = &vbo[vcount++];
+		v->x = cx + xs[i] * sx * 0.5f; v->y = cy + ys[i] * sy * 0.5f; v->z = z;
+		v->r = r; v->g = g; v->b = b; v->u = v->v = 0.0f;
+	}
+}
+
+/* the school (building, path, garden, trees, gate, fence) + collision: generated by tools/gen_school.py */
+#include "school.h"
+
+static bool loadTexture(C3D_Tex* tex, const void* data)
+{
+	if (!C3D_TexInit(tex, TEX_SIZE, TEX_SIZE, GPU_RGBA8)) return false;
+	C3D_TexLoadImage(tex, data, GPU_TEXFACE_2D, 0);
+	C3D_TexFlush(tex);
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+	return true;
+}
+
+/* ---- debug view (press X to cycle, in game) ---- */
+/* look 0 = baked vertex colours (no texture needed, ALWAYS coloured)
+   look 1 = texture (needs working texture sampling)
+   look 2 = texture only, look 3 = UVs as colours (debug) */
+static const char* dbgNames[4] = {
+	"0 vertex colors   ", "1 textured        ", "2 texture only    ", "3 UV debug colors "
+};
+
+static void applyLook(Vertex* gv, int n, int mode)
+{
+	if (mode == 0) { girl_set_color_mode(&gv[0].x, sizeof(Vertex) / sizeof(float), 1); return; }
+	girl_set_color_mode(&gv[0].x, sizeof(Vertex) / sizeof(float), 0);
+	if (mode == 3)
+		for (int i = 0; i < n; i++) { gv[i].r = gv[i].u; gv[i].g = gv[i].v; gv[i].b = 0.0f; }
+}
+
+/* ---------- tiny UI: 5x7 bitmap font drawn as coloured rectangles (top screen, 400x240) ---------- */
+
+typedef struct { char c; unsigned char r[7]; } Glyph;
+
+static const Glyph font[] = {
+	{' ', {0, 0, 0, 0, 0, 0, 0}},
+	{'A', {0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001}},
+	{'B', {0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110}},
+	{'C', {0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110}},
+	{'D', {0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110}},
+	{'E', {0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111}},
+	{'F', {0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000}},
+	{'G', {0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111}},
+	{'H', {0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001}},
+	{'I', {0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110}},
+	{'J', {0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100}},
+	{'K', {0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001}},
+	{'L', {0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111}},
+	{'M', {0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001}},
+	{'N', {0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001}},
+	{'O', {0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110}},
+	{'P', {0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000}},
+	{'Q', {0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101}},
+	{'R', {0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001}},
+	{'S', {0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110}},
+	{'T', {0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100}},
+	{'U', {0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110}},
+	{'V', {0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100}},
+	{'W', {0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010}},
+	{'X', {0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001}},
+	{'Y', {0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100}},
+	{'Z', {0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111}},
+	{'0', {0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110}},
+	{'1', {0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110}},
+	{'2', {0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111}},
+	{'3', {0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110}},
+	{'4', {0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010}},
+	{'5', {0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110}},
+	{'6', {0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110}},
+	{'7', {0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000}},
+	{'8', {0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110}},
+	{'9', {0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100}},
+	{'-', {0, 0, 0, 0b11111, 0, 0, 0}},
+	{':', {0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0}},
+	{'.', {0, 0, 0, 0, 0, 0b01100, 0b01100}},
+	{'/', {0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000}},
+	{'+', {0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0}},
+	{'=', {0, 0, 0b11111, 0, 0b11111, 0, 0}},
+	{'>', {0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000}},
+	{'<', {0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001}},
+	{'!', {0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100}},
+};
+
+static const unsigned char* glyphOf(char c)
+{
+	for (unsigned i = 0; i < sizeof(font) / sizeof(font[0]); i++)
+		if (font[i].c == c) return font[i].r;
+	return NULL;
+}
+
+static void uiRect(float x, float y, float w, float h, float r, float g, float b)
+{
+	if (tcount + 6 > tmax) return;
+	const float xs[6] = {x, x + w, x + w, x, x + w, x};
+	const float ys[6] = {y, y, y + h, y, y + h, y + h};
+	for (int i = 0; i < 6; i++) {
+		Vertex* q = &tbuf[tcount++];
+		q->x = xs[i]; q->y = ys[i]; q->z = 0.0f;
+		q->r = r; q->g = g; q->b = b;
+		q->u = q->v = 0.0f;
+	}
+}
+
+static int uiTextW(int s, const char* str)
+{
+	int n = (int)strlen(str);
+	return n ? n * 6 * s - s : 0;
+}
+
+/* one text line, pixel size s; each lit run in a row is merged into one rectangle */
+static void uiText(int x, int y, int s, const char* str, float r, float g, float b)
+{
+	for (; *str; str++, x += 6 * s) {
+		const unsigned char* gl = glyphOf((char)toupper((unsigned char)*str));
+		if (!gl) continue;
+		for (int row = 0; row < 7; row++) {
+			int col = 0;
+			while (col < 5) {
+				if (gl[row] & (0x10 >> col)) {
+					int start = col;
+					while (col < 5 && (gl[row] & (0x10 >> col))) col++;
+					uiRect(x + start * s, y + row * s, (col - start) * s, s, r, g, b);
+				} else col++;
+			}
+		}
+	}
+}
+
+/* text with a dark drop shadow */
+static void uiTextS(int x, int y, int s, const char* str, float r, float g, float b)
+{
+	int o = s > 2 ? 2 : 1;
+	uiText(x + o, y + o, s, str, 0.45f, 0.20f, 0.40f);
+	uiText(x, y, s, str, r, g, b);
+}
+
+static void uiTextC(int y, int s, const char* str, float r, float g, float b)
+{
+	uiTextS((400 - uiTextW(s, str)) / 2, y, s, str, r, g, b);
+}
+
+
+static void uiQuad(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+                   float r, float g, float b)
+{
+	if (tcount + 6 > tmax) return;
+	const float xs[6] = {x0, x1, x2, x0, x2, x3}, ys[6] = {y0, y1, y2, y0, y2, y3};
+	for (int i = 0; i < 6; i++) {
+		Vertex* q = &tbuf[tcount++];
+		q->x = xs[i]; q->y = ys[i]; q->z = 0.0f;
+		q->r = r; q->g = g; q->b = b; q->u = q->v = 0.0f;
+	}
+}
+
+static const unsigned char heartPat[6] = {0b0110110, 0b1111111, 0b1111111, 0b0111110, 0b0011100, 0b0001000};
+
+static void uiHeart(int x, int y, int s, float r, float g, float b)
+{
+	for (int row = 0; row < 6; row++) {
+		int col = 0;
+		while (col < 7) {
+			if (heartPat[row] & (0x40 >> col)) {
+				int st = col;
+				while (col < 7 && (heartPat[row] & (0x40 >> col))) col++;
+				uiRect(x + st * s, y + row * s, (col - st) * s, s, r, g, b);
+			} else col++;
+		}
+	}
+}
+
+/* text with a coloured drop shadow */
+static void uiTextSh(int x, int y, int s, const char* str, float r, float g, float b,
+                     float sr, float sg, float sb)
+{
+	int o = s > 2 ? 2 : 1;
+	uiText(x + o, y + o, s, str, sr, sg, sb);
+	uiText(x, y, s, str, r, g, b);
+}
+
+/* rounded button */
+static void uiPill(float x, float y, float w, float h, float r, float g, float b)
+{
+	uiRect(x + 6, y, w - 12, h, r, g, b);
+	uiRect(x + 3, y + 2, w - 6, h - 4, r, g, b);
+	uiRect(x, y + 5, w, h - 10, r, g, b);
+}
+
+static void uiButton(float x, float y, float w, float h)
+{
+	uiPill(x - 2, y - 2, w + 4, h + 4, 1.0f, 1.0f, 1.0f);
+	uiPill(x, y, w, h, 0.98f, 0.45f, 0.76f);
+}
+
+static void uiBadge(float x, float y, const char* letter)
+{
+	uiPill(x, y, 22, 22, 0.12f, 0.04f, 0.15f);
+	uiText((int)x + 6, (int)y + 4, 2, letter, 1.0f, 0.55f, 0.85f);
+}
+
+/* left panel's right edge is a "<" chevron */
+static float panelEdge(float y)
+{
+	return y < 120.0f ? 226.0f - 28.0f * y / 120.0f : 198.0f + 28.0f * (y - 120.0f) / 120.0f;
+}
+
+/* menu background: pink heart panel, white tilted border, title, buttons. Built once into dst. */
+static void buildMenuBg(Vertex* dst, int maxv, int* outCount)
+{
+	Vertex* sb = tbuf; int sc = tcount, sm = tmax;
+	tbuf = dst; tcount = 0; tmax = maxv;
+
+	uiQuad(0, 0, 226, 0, 198, 120, 0, 120, 0.98f, 0.45f, 0.76f);
+	uiQuad(0, 120, 198, 120, 226, 240, 0, 240, 0.98f, 0.45f, 0.76f);
+	for (int gy = 0; gy < 10; gy++) {                       /* heart pattern */
+		int y = 6 + gy * 24;
+		for (int gx = 0; gx < 8; gx++) {
+			int x = 6 + gx * 28 + ((gy & 1) ? 14 : 0);
+			float e = panelEdge(y) < panelEdge(y + 12) ? panelEdge(y) : panelEdge(y + 12);
+			if (x + 14 > e - 14) continue;
+			uiHeart(x, y, 2, 1.0f, 0.64f, 0.85f);
+		}
+	}
+	uiQuad(226, 0, 240, 0, 212, 120, 198, 120, 1.0f, 1.0f, 1.0f);       /* white tilted border */
+	uiQuad(198, 120, 212, 120, 240, 240, 226, 240, 1.0f, 1.0f, 1.0f);
+
+	/* title */
+	uiTextSh(8, 8, 3, "SCHOOL LIFE", 1.0f, 1.0f, 1.0f, 0.72f, 0.10f, 0.48f);
+	uiRect(0, 33, 206, 27, 0.80f, 0.20f, 0.58f);
+	uiTextSh(10, 36, 3, "SIMULATOR", 1.0f, 1.0f, 1.0f, 0.50f, 0.05f, 0.35f);
+	uiHeart(176, 41, 2, 1.0f, 1.0f, 1.0f);
+
+	/* buttons */
+	uiButton(-12, 206, 194, 28);
+	uiTextSh(14, 212, 2, "CONFIRM", 1.0f, 1.0f, 1.0f, 0.72f, 0.10f, 0.48f);
+	uiBadge(150, 209, "A");
+	uiButton(226, 172, 200, 28);
+	uiBadge(230, 175, "Y");
+	uiTextSh(262, 179, 2, "EXTRAS", 1.0f, 1.0f, 1.0f, 0.72f, 0.10f, 0.48f);
+	uiButton(226, 206, 200, 28);
+	uiBadge(230, 209, "X");
+	uiTextSh(262, 213, 2, "EXIT", 1.0f, 1.0f, 1.0f, 0.72f, 0.10f, 0.48f);
+
+	*outCount = tcount;
+	tbuf = sb; tcount = sc; tmax = sm;
+}
+
+static void drawMenuItems(int sel, bool hasGame)
+{
+	static const char* it[6] = {"RESUME GAME", "NEW GAME", "LOAD GAME", "MISSION MODE", "SETTINGS", "CREDITS"};
+	for (int i = 0; i < 6; i++) {
+		int y = 70 + i * 21;
+		if (i == 0 && !hasGame) { uiText(10, y, 2, it[i], 0.92f, 0.62f, 0.82f); continue; }
+		uiTextSh(10, y, 2, it[i], 1.0f, i == sel ? 1.0f : 0.92f, i == sel ? 1.0f : 0.96f, 0.72f, 0.10f, 0.48f);
+		if (i == sel) uiHeart(10 + uiTextW(2, it[i]) + 8, y + 1, 2, 1.0f, 1.0f, 1.0f);
+	}
+	uiText(10, 191, 1, "MADE BY: MHYCAKES", 1.0f, 0.92f, 0.97f);
+}
+
+/* plain (no shadow) centred text, for the pastel screens */
+static void uiTextCP(int y, int s, const char* str, float r, float g, float b)
+{
+	uiText((400 - uiTextW(s, str)) / 2, y, s, str, r, g, b);
+}
+
+/* ---------- bottom screen (console) ---------- */
+
+static void showBottom(State st, int dbg, bool texOk)
+{
+	consoleClear();
+	switch (st) {
+	case ST_TITLE:
+		printf("\x1b[14;11HPress START to Play");
+		printf("\x1b[27;12HMade by: mhycakes");
+		break;
+	case ST_MENU:
+		printf("\x1b[3;10HSCHOOL LIFE SIMULATOR");
+		printf("\x1b[12;9HD-Pad Up/Down : Select");
+		printf("\x1b[14;9HA : Confirm      B : Back");
+		printf("\x1b[16;9HY : Extras       X : Exit");
+		break;
+	case ST_SOON:
+		printf("\x1b[12;14HCOMING SOON");
+		printf("\x1b[14;14HB : Back");
+		break;
+	case ST_HOWTO:
+		printf("\x1b[3;14HHOW TO PLAY");
+		printf("\x1b[14;14HB : Back");
+		break;
+	case ST_CREDITS:
+		printf("\x1b[8;10HSCHOOL LIFE SIMULATOR");
+		printf("\x1b[12;12HMade by: mhycakes");
+		printf("\x1b[14;8HMade on Android + GitHub");
+		printf("\x1b[22;14HB : Back");
+		break;
+	case ST_PAUSE:
+		printf("\x1b[3;17HPAUSED");
+		printf("\x1b[13;9HD-Pad Up/Down : Select");
+		printf("\x1b[15;9HA : Confirm");
+		printf("\x1b[17;9HSTART : Resume");
+		break;
+	case ST_PLAY:
+		printf("\x1b[3;10HSCHOOL LIFE SIMULATOR");
+		printf("\x1b[8;6HWalk : Circle Pad");
+		printf("\x1b[10;6HRun  : L or R + Circle Pad");
+		printf("\x1b[12;6HJump : B");
+		printf("\x1b[14;6HZoom : D-Pad Up / Down");
+		printf("\x1b[16;6HCamera preset : Y");
+		printf("\x1b[18;6HTurn camera : C-stick, D-Pad L/R,");
+		printf("\x1b[19;6H              or drag this screen");
+		printf("\x1b[20;6HReset camera : SELECT");
+		if (!texOk) printf("\x1b[21;2Htexture load FAILED (use look 0)");
+		printf("\x1b[22;2HX = look: %s", dbgNames[dbg]);
+		printf("\x1b[24;2HIf she looks white/wrong, press X");
+		printf("\x1b[26;6HSTART : Pause");
+		break;
+	}
+	gfxFlushBuffers();
+	gfxScreenSwapBuffers(GFX_BOTTOM, false);
+}
+
+/* ---------- main ---------- */
+
+int main(int argc, char** argv)
+{
+	gfxInitDefault();
+	irrstInit();   /* C-stick (New 3DS / Circle Pad Pro); harmless if absent */
+	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+
+	/* bottom screen: text console */
+	consoleInit(GFX_BOTTOM, NULL);
+
+	/* top screen: 3D */
+	C3D_RenderTarget* top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+	C3D_RenderTargetSetOutput(top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+	/* shader */
+	DVLB_s* dvlb = DVLB_ParseFile((u32*)vshader_shbin, vshader_shbin_size);
+	shaderProgram_s program;
+	shaderProgramInit(&program);
+	shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
+	C3D_BindProgram(&program);
+
+	int uProj = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+	int uView = shaderInstanceGetUniformLocation(program.vertexShader, "modelView");
+
+	/* vertex format: position (3 floats) + color (3 floats) + texcoord (2 floats) */
+	C3D_AttrInfo* attr = C3D_GetAttrInfo();
+	AttrInfo_Init(attr);
+	AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
+	AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 3);
+	AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 2);
+
+	/* textures */
+	C3D_Tex texFace, texBody;
+	bool okFace = loadTexture(&texFace, aoi_face_bin);
+	bool okBody = loadTexture(&texBody, aoi_body_bin);
+	bool texOk = okFace && okBody;
+	int dbg = 0;   /* start with baked vertex colours: guaranteed colour */
+
+	/* one vertex buffer: [island (built once)] [girl (re-skinned every frame)] ... [UI rectangles] */
+	const int girlVerts = girl_vertex_count();
+	const int girlIdx = girl_index_count();
+	const int faceIdx = girl_face_index_count();
+	vmax = 18000;   /* island 2340 + school ~15000 (gen_school.py prints the exact count) */
+	const int tbase = vmax + girlVerts;
+	const int sbase = tbase + TEXT_MAX;   /* static menu background lives after the UI buffer */
+	vbo = (Vertex*)linearAlloc(sizeof(Vertex) * (sbase + STATIC_MAX));
+	vcount = 0;
+	drawIsland();
+	const int islandVerts = vcount;
+	drawSchoolGrass();                                   /* menu only (the island has its own ground) */
+	const int grassVerts = vcount - islandVerts;
+	drawSchool();
+	const int schoolVerts = vcount - islandVerts - grassVerts;
+	const int sceneVerts = vcount;
+	Vertex* girlV = &vbo[sceneVerts];
+	tbuf = &vbo[tbase];
+	int menuBgCount = 0;
+	buildMenuBg(&vbo[sbase], STATIC_MAX, &menuBgCount);
+	GSPGPU_FlushDataCache(&vbo[sbase], sizeof(Vertex) * menuBgCount);
+	girl_fill_static(&girlV[0].x, sizeof(Vertex) / sizeof(float));
+	applyLook(girlV, girlVerts, dbg);
+	GSPGPU_FlushDataCache(vbo, sizeof(Vertex) * tbase);
+
+	/* girl index buffer (offset to where her vertices live in the shared vbo) */
+	u16* ibo = (u16*)linearAlloc(sizeof(u16) * girlIdx);
+	const unsigned short* src = girl_indices();
+	for (int i = 0; i < girlIdx; i++) ibo[i] = (u16)(src[i] + sceneVerts);
+	GSPGPU_FlushDataCache(ibo, sizeof(u16) * girlIdx);
+
+	C3D_BufInfo* buf = C3D_GetBufInfo();
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, vbo, sizeof(Vertex), 3, 0x210);
+
+	C3D_CullFace(GPU_CULL_NONE);
+
+	C3D_Mtx projection, ortho, ident;
+	Mtx_PerspTilt(&projection, C3D_AngleFromDegrees(60.0f), C3D_AspectRatioTop, 0.1f, 100.0f, false);
+	Mtx_OrthoTilt(&ortho, 0.0f, 400.0f, 240.0f, 0.0f, 1.0f, -1.0f, true);   /* UI: pixels, y down */
+	Mtx_Identity(&ident);
+
+	/* game state */
+	float px = 0, pz = 0;   /* girl position */
+	float gy = 0, vy = 0;   /* height + vertical speed */
+	float yaw = 0;          /* girl facing */
+	float cam = 0;          /* camera yaw (follows behind girl) */
+	float phase = 0;        /* walk cycle */
+	float swing = 0;        /* limb swing amount */
+	static const float camPresets[3] = {2.2f, 3.6f, 5.5f};   /* close / normal / far */
+	int camPreset = 1;
+	float camDistTarget = camPresets[1];   /* distance behind the girl */
+	float camDist = camPresets[1];
+	float camPitch = 0.37f;     /* camera elevation angle (rad) */
+	float camIdle = 99.0f;      /* seconds since the player last turned the camera by hand */
+	bool touching = false;      /* touch-drag state */
+	int lastTx = 0, lastTy = 0;
+	u64 last = osGetTime();
+
+	/* menu state */
+	State state = ST_TITLE;
+	int shown = -1;             /* which state the bottom screen currently shows */
+	int menuSel = 1, pauseSel = 0;
+	bool hasGame = false;       /* a game has been started (Resume Game works) */
+	bool quit = false;          /* Exit -> back to the Homebrew Launcher */
+	const char* soonName = "";
+	float titleAng = 0.0f;      /* title camera orbit */
+		bool needReset = true;
+	float idleT = 0.0f;         /* idle-pose clock */
+
+	static const char* pauseItems[3] = {"RESUME", "RESTART", "QUIT TO MENU"};
+
+	while (aptMainLoop() && !quit) {
+		hidScanInput();
+		u32 kDown = hidKeysDown();
+		u32 kHeld = hidKeysHeld();
+
+		u64 now = osGetTime();
+		float dt = (now - last) / 1000.0f;
+		last = now;
+		if (dt > 0.05f) dt = 0.05f;
+
+		if (needReset) {   /* new game / restart */
+			px = pz = gy = vy = yaw = cam = phase = swing = 0.0f;
+			pz = 7.0f; yaw = cam = PI;                    /* start on the path, facing the school */
+			camPreset = 1; camDistTarget = camDist = camPresets[1];
+			camPitch = 0.37f; camIdle = 99.0f; touching = false;
+			needReset = false;
+		}
+
+		idleT += dt;
+		const State st0 = state;   /* state at the start of this frame */
+
+		switch (st0) {
+		case ST_TITLE:
+			titleAng += 0.35f * dt;
+			if (kDown & KEY_START) { state = ST_MENU; menuSel = hasGame ? 0 : 1; }
+			break;
+
+		case ST_MENU:
+			if (kDown & KEY_DUP) {
+				do menuSel = (menuSel + 5) % 6; while (menuSel == 0 && !hasGame);
+			}
+			if (kDown & KEY_DDOWN) {
+				do menuSel = (menuSel + 1) % 6; while (menuSel == 0 && !hasGame);
+			}
+			if (kDown & KEY_A) {
+				switch (menuSel) {
+				case 0: if (hasGame) state = ST_PLAY; break;                         /* Resume Game  */
+				case 1: needReset = true; hasGame = true; state = ST_PLAY; break;    /* New Game     */
+				case 2: soonName = "LOAD GAME"; state = ST_SOON; break;
+				case 3: soonName = "MISSION MODE"; state = ST_SOON; break;
+				case 4: state = ST_HOWTO; break;                                      /* Settings: controls */
+				default: state = ST_CREDITS; break;                                   /* Credits      */
+				}
+			}
+			if (kDown & KEY_Y) state = ST_CREDITS;     /* Extras */
+			if (kDown & KEY_X) quit = true;            /* Exit   */
+			if (kDown & KEY_B) state = ST_TITLE;
+			break;
+
+		case ST_HOWTO:
+		case ST_CREDITS:
+		case ST_SOON:
+			if (kDown & KEY_B) state = ST_MENU;
+			break;
+
+		case ST_PAUSE:
+			if (kDown & KEY_DUP)   pauseSel = (pauseSel + 2) % 3;
+			if (kDown & KEY_DDOWN) pauseSel = (pauseSel + 1) % 3;
+			if (kDown & KEY_START) state = ST_PLAY;
+			if (kDown & KEY_A) {
+				if (pauseSel == 0) state = ST_PLAY;
+				else if (pauseSel == 1) { needReset = true; state = ST_PLAY; }
+				else { state = ST_MENU; menuSel = 0; }
+			}
+			break;
+
+		case ST_PLAY:
+			if (kDown & KEY_START) { state = ST_PAUSE; pauseSel = 0; touching = false; break; }
+			if (kDown & KEY_X) {
+				dbg = (dbg + 1) & 3;
+				applyLook(girlV, girlVerts, dbg);
+				printf("\x1b[22;2HX = look: %s", dbgNames[dbg]);
+				gfxFlushBuffers();
+				gfxScreenSwapBuffers(GFX_BOTTOM, false);
+			}
+
+			/* camera zoom: D-Pad Up = closer, D-Pad Down = farther, Y = next preset */
+			if (kHeld & KEY_DUP)   camDistTarget -= 4.0f * dt;
+			if (kHeld & KEY_DDOWN) camDistTarget += 4.0f * dt;
+			if (kDown & KEY_Y) { camPreset = (camPreset + 1) % 3; camDistTarget = camPresets[camPreset]; }
+			camDistTarget = clampf(camDistTarget, 1.6f, 9.0f);
+			camDist += (camDistTarget - camDist) * fminf(1.0f, 10.0f * dt);   /* smooth */
+
+			/* free camera: C-stick, D-Pad Left/Right, or drag on the touch screen */
+			{
+				bool moved = false;
+				irrstScanInput();
+				circlePosition csPos;
+				irrstCstickRead(&csPos);
+				float csx = csPos.dx / 156.0f, csy = csPos.dy / 156.0f;
+				if (fabsf(csx) > 0.15f) { cam -= csx * 2.5f * dt; moved = true; }
+				if (fabsf(csy) > 0.15f) { camPitch -= csy * 1.5f * dt; moved = true; }
+				if (kHeld & KEY_DLEFT)  { cam += 2.0f * dt; moved = true; }
+				if (kHeld & KEY_DRIGHT) { cam -= 2.0f * dt; moved = true; }
+				if (kHeld & KEY_TOUCH) {
+					touchPosition tp;
+					hidTouchRead(&tp);
+					if (touching) {
+						cam      += (tp.px - lastTx) * 0.012f;   /* drag right = turn view left (grab the world) */
+						camPitch -= (tp.py - lastTy) * 0.010f;   /* drag up = camera goes higher */
+						moved = true;
+					}
+					touching = true; lastTx = tp.px; lastTy = tp.py;
+				} else {
+					touching = false;
+				}
+				if (kDown & KEY_SELECT) { cam = yaw; camPitch = 0.37f; camIdle = 99.0f; moved = false; }
+				camPitch = clampf(camPitch, -0.05f, 1.30f);
+				if (moved) camIdle = 0.0f; else camIdle += dt;
+			}
+
+			/* Circle Pad */
+			circlePosition cp;
+			hidCircleRead(&cp);
+			float sx = cp.dx / 156.0f;
+			float sy = cp.dy / 156.0f;
+			float mag = sqrtf(sx * sx + sy * sy);
+			if (mag < 0.12f) { sx = sy = 0; mag = 0; }
+			if (mag > 1.0f) { sx /= mag; sy /= mag; mag = 1.0f; }
+
+			bool run = (kHeld & (KEY_L | KEY_R)) != 0;
+			float speed = run ? 8.0f : 4.0f;
+
+			if (mag > 0) {
+				/* move relative to camera */
+				float fx = sinf(cam), fz = cosf(cam);
+				float rx = -cosf(cam), rz = sinf(cam);
+				float dx = fx * sy + rx * sx;
+				float dz = fz * sy + rz * sx;
+
+				px += dx * speed * dt;
+				pz += dz * speed * dt;
+
+				float target = atan2f(dx, dz);
+				yaw += angDiff(target, yaw) * fminf(1.0f, 12.0f * dt);
+				if (camIdle > 1.5f) cam += angDiff(yaw, cam) * fminf(1.0f, 2.0f * dt);   /* auto-follow pauses while you steer */
+			}
+			px = clampf(px, -ISLAND_HALF, ISLAND_HALF);
+			pz = clampf(pz, -ISLAND_HALF, ISLAND_HALF);
+			schoolCollide(&px, &pz, 0.45f);               /* walls, trees, benches, fence, gate ... */
+
+			/* walk animation */
+			float tgtSwing = (mag > 0 && gy <= 0.01f) ? mag * (run ? 0.9f : 0.6f) : 0.0f;
+			swing += (tgtSwing - swing) * fminf(1.0f, 12.0f * dt);
+			if (mag > 0) phase += (run ? 14.0f : 9.0f) * mag * dt;
+
+			/* Jump (B) */
+			if ((kDown & KEY_B) && gy <= 0.0f) vy = 9.0f;
+			vy -= 25.0f * dt;
+			gy += vy * dt;
+			if (gy <= 0.0f) { gy = 0.0f; if (vy < 0) vy = 0; }
+			break;
+		}
+
+		/* bottom screen follows the state */
+		if (state != (State)shown) { showBottom(state, dbg, texOk); shown = state; }
+
+		/* ---- what to draw this frame ---- */
+		u32 clearCol = CLEAR_COLOR;
+		bool showGirl = true, showIsland = false, showSchool = false, showBuilding = false;
+		float wx = 0, wyy = 0, wz = 0, wyaw = 0, wphase = 0, wswing = 0;
+		bool wair = false, widle = false;
+		C3D_FVec eye, tgt;
+		C3D_FVec up = FVec3_New(0.0f, 1.0f, 0.0f);
+
+		switch (state) {
+		case ST_TITLE:   /* girl in the middle, camera slowly orbits her */
+			showIsland = true; widle = true; wphase = idleT;
+			eye = FVec3_New(sinf(titleAng) * 4.4f, 1.35f, cosf(titleAng) * 4.4f);
+			tgt = FVec3_New(0.0f, 1.0f, 0.0f);
+			break;
+		case ST_MENU:    /* girl on the right, in front of the school; pink panel covers the left */
+			showSchool = true; widle = true; wphase = idleT;
+			wyaw = 0.25f + 0.2f * sinf(idleT * 0.6f);
+			eye = FVec3_New(-1.3f, 1.2f, 2.7f);
+			tgt = FVec3_New(-1.3f, 1.15f, 0.0f);
+			break;
+		case ST_PLAY:
+		case ST_PAUSE: { /* camera behind the girl */
+			showIsland = true; showBuilding = true;
+			wx = px; wyy = gy; wz = pz; wyaw = yaw; wphase = phase; wswing = swing; wair = gy > 0.01f;
+			float tgtY = 1.3f + gy * 0.5f;
+			float eyeY = tgtY + camDist * sinf(camPitch);
+			if (eyeY < 0.4f) eyeY = 0.4f;                       /* never dip into the ground */
+			float flat = camDist * cosf(camPitch);
+			eye = FVec3_New(px - sinf(cam) * flat, eyeY, pz - cosf(cam) * flat);
+			tgt = FVec3_New(px, tgtY, pz);
+			break;
+		}
+		default:         /* HOW TO PLAY / CREDITS: flat background */
+			showGirl = false;
+			clearCol = MENU_CLEAR;
+			eye = FVec3_New(0.0f, 1.0f, 4.0f);
+			tgt = FVec3_New(0.0f, 1.0f, 0.0f);
+			break;
+		}
+		C3D_Mtx view;
+		Mtx_LookAt(&view, eye, tgt, up, false);
+
+		/* ---- build the UI for this frame ---- */
+		tcount = 0;
+		switch (state) {
+		case ST_TITLE:
+			uiTextC(14, 3, "SCHOOL LIFE SIMULATOR", 1.0f, 0.88f, 0.96f);
+			break;
+
+		case ST_MENU:
+			drawMenuItems(menuSel, hasGame);
+			break;
+
+		case ST_SOON:
+			uiTextCP(70, 4, soonName, 0.42f, 0.14f, 0.36f);
+			uiTextCP(120, 3, "COMING SOON", 0.50f, 0.20f, 0.42f);
+			uiText((400 - uiTextW(2, "B = BACK")) / 2, 216, 2, "B = BACK", 0.42f, 0.14f, 0.36f);
+			break;
+
+		case ST_HOWTO: {
+			static const char* lines[5] = {
+				"CIRCLE PAD = WALK", "L/R + CIRCLE PAD = RUN", "B = JUMP",
+				"D-PAD UP/DOWN = ZOOM", "Y = CAMERA"
+			};
+			uiTextCP(14, 4, "HOW TO PLAY", 0.42f, 0.14f, 0.36f);
+			for (int i = 0; i < 5; i++)
+				uiText(40, 72 + i * 28, 2, lines[i], 0.50f, 0.20f, 0.42f);
+			uiText((400 - uiTextW(2, "B = BACK")) / 2, 216, 2, "B = BACK", 0.42f, 0.14f, 0.36f);
+			break;
+		}
+
+		case ST_CREDITS:
+			uiTextCP(44, 3, "SCHOOL LIFE SIMULATOR", 0.42f, 0.14f, 0.36f);
+			uiTextCP(104, 3, "MADE BY: MHYCAKES", 0.50f, 0.20f, 0.42f);
+			uiTextCP(150, 2, "MADE ON ANDROID + GITHUB", 0.50f, 0.20f, 0.42f);
+			uiText((400 - uiTextW(2, "B = BACK")) / 2, 216, 2, "B = BACK", 0.42f, 0.14f, 0.36f);
+			break;
+
+		case ST_PAUSE:
+			uiRect(88, 48, 224, 154, 1.0f, 1.0f, 1.0f);          /* border */
+			uiRect(92, 52, 216, 146, 0.98f, 0.45f, 0.76f);    /* panel */
+			uiTextC(62, 3, "PAUSED", 1.0f, 1.0f, 1.0f);
+			for (int i = 0; i < 3; i++) {
+				int y = 112 + i * 28;
+				bool sel = (i == pauseSel);
+				if (sel) uiRect(100, y - 5, 200, 24, 1.0f, 0.66f, 0.86f);
+				uiText(108, y, 2, sel ? ">" : " ", 1.0f, 1.0f, 1.0f);
+				uiText(132, y, 2, pauseItems[i], 1.0f, sel ? 1.0f : 0.90f, sel ? 1.0f : 0.95f);
+			}
+			break;
+
+		default: break;
+		}
+
+		/* render */
+		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+		C3D_RenderTargetClear(top, C3D_CLEAR_ALL, clearCol, 0);
+		C3D_FrameDrawOn(top);
+		C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+
+		if (showGirl) {
+			/* pose + skin the girl, then upload her vertices */
+			if (widle)
+				girl_pose_idle(&girlV[0].x, sizeof(Vertex) / sizeof(float), wx, wyy, wz, wyaw, wphase);
+			else
+				girl_pose(&girlV[0].x, sizeof(Vertex) / sizeof(float),
+				          wx, wyy, wz, wyaw, wphase, wswing, wair);
+			GSPGPU_FlushDataCache(girlV, sizeof(Vertex) * girlVerts);
+
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProj, &projection);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &view);
+
+			/* island: plain vertex colors */
+			C3D_TexEnv* env = C3D_GetTexEnv(0);
+			C3D_TexEnvInit(env);
+			C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+			C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+			if (showIsland) C3D_DrawArrays(GPU_TRIANGLES, 0, islandVerts);
+			if (showSchool) C3D_DrawArrays(GPU_TRIANGLES, islandVerts, grassVerts + schoolVerts);          /* menu */
+			if (showBuilding) C3D_DrawArrays(GPU_TRIANGLES, islandVerts + grassVerts, schoolVerts);        /* in game */
+
+			/* girl: texture (x white vertex color) */
+			C3D_TexEnvInit(env);
+			if (dbg == 1) {
+				C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+				C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+			} else if (dbg == 2) {
+				C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+				C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+			} else {
+				C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+				C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+			}
+			C3D_TexBind(0, &texFace);
+			C3D_DrawElements(GPU_TRIANGLES, faceIdx, C3D_UNSIGNED_SHORT, ibo);
+			C3D_TexBind(0, &texBody);
+			C3D_DrawElements(GPU_TRIANGLES, girlIdx - faceIdx, C3D_UNSIGNED_SHORT, ibo + faceIdx);
+		}
+
+		/* UI on top: 2D projection, no depth test, plain vertex colors */
+		if (tcount > 0 || state == ST_MENU) {
+			if (tcount > 0) GSPGPU_FlushDataCache(tbuf, sizeof(Vertex) * tcount);
+			C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProj, &ortho);
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uView, &ident);
+			C3D_TexEnv* env = C3D_GetTexEnv(0);
+			C3D_TexEnvInit(env);
+			C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+			C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+			if (state == ST_MENU) C3D_DrawArrays(GPU_TRIANGLES, sbase, menuBgCount);   /* panel, title, buttons */
+			if (tcount > 0) C3D_DrawArrays(GPU_TRIANGLES, tbase, tcount);
+		}
+
+		C3D_FrameEnd(0);
+	}
+
+	linearFree(ibo);
+	linearFree(vbo);
+	C3D_TexDelete(&texFace);
+	C3D_TexDelete(&texBody);
+	shaderProgramFree(&program);
+	DVLB_Free(dvlb);
+	C3D_Fini();
+	irrstExit();
+	gfxExit();
+	return 0;
+}

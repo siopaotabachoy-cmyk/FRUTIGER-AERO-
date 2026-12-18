@@ -19,6 +19,8 @@ static char updBuf[6144];            // the start of GitHub's answer (the versio
 static size_t updBufLen;
 static u64 updShownAt;
 static int updCancelled;
+static int updCurl, updHttp;         // why the last request failed (shown in the error message)
+static char updErr[64];
 
 // ---- the touch screen while we work ----
 static void updShow(int pct, const char *line1, const char *line2)
@@ -58,7 +60,7 @@ static size_t updWriteText(char *p, size_t s, size_t n, void *u)
     return got;
 }
 
-typedef struct { Handle cia; FILE *file; u64 off; u64 total; int pct; int failed; } UpdDl;
+typedef struct { Handle cia; FILE *file; u64 off; u64 total; int pct; int failed; Result wr; } UpdDl;
 
 static size_t updWriteFile(char *p, size_t s, size_t n, void *u)
 {
@@ -66,7 +68,8 @@ static size_t updWriteFile(char *p, size_t s, size_t n, void *u)
     size_t got = s * n;
     if (d->cia) { // straight into the installer
         u32 w = 0;
-        if (R_FAILED(FSFILE_Write(d->cia, &w, d->off, p, (u32)got, 0)) || w != got) { d->failed = 1; return 0; }
+        Result wr = FSFILE_Write(d->cia, &w, d->off, p, (u32)got, 0);
+        if (R_FAILED(wr) || w != got) { d->wr = wr; d->failed = 1; return 0; }
     } else if (!d->file || fwrite(p, 1, got, d->file) != got) { d->failed = 1; return 0; }
     d->off += got;
     return got;
@@ -121,6 +124,9 @@ static int updGet(const char *url, UpdDl *dl)
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 12L);
     }
     CURLcode r = curl_easy_perform(c);
+    long hc = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &hc);
+    updCurl = (int)r; updHttp = (int)hc;
     curl_easy_cleanup(c);
     return r == CURLE_OK;
 }
@@ -173,7 +179,8 @@ static int updInstall(int build)
         if (dl.file) fclose(dl.file);
         if (!ok || dl.failed) {
             remove(UPD_3DSX_OUT ".new");
-            uiToast(updCancelled ? "Update cancelled" : "Download failed. Try again later");
+            snprintf(updErr, sizeof(updErr), "Download failed (curl %d, http %d)", updCurl, updHttp);
+            uiToast(updCancelled ? "Update cancelled" : updErr);
             return 0;
         }
         remove(UPD_3DSX_OUT);
@@ -184,18 +191,22 @@ static int updInstall(int build)
         return 1;
     }
 
-    if (R_FAILED(amInit())) { uiToast("The installer is not available"); return 0; }
-    if (R_FAILED(AM_StartCiaInstall(MEDIATYPE_SD, &dl.cia))) { amExit(); uiToast("Could not start the install"); return 0; }
+    Result ra = amInit();
+    if (R_FAILED(ra)) { snprintf(updErr, sizeof(updErr), "Installer not available (%08lX)", (unsigned long)ra); uiToast(updErr); return 0; }
+    Result rs = AM_StartCiaInstall(MEDIATYPE_SD, &dl.cia);
+    if (R_FAILED(rs)) { amExit(); snprintf(updErr, sizeof(updErr), "Could not start install (%08lX)", (unsigned long)rs); uiToast(updErr); return 0; }
     int ok = updGet(UPD_CIA_URL, &dl);
     if (!ok || dl.failed) {
         AM_CancelCIAInstall(dl.cia);
         amExit();
-        uiToast(updCancelled ? "Update cancelled" : dl.failed ? "Install failed: is the SD card full?" : "Download failed. Try again later");
+        if (dl.failed) snprintf(updErr, sizeof(updErr), "Write failed (%08lX)", (unsigned long)dl.wr);
+        else snprintf(updErr, sizeof(updErr), "Download failed (curl %d, http %d)", updCurl, updHttp);
+        uiToast(updCancelled ? "Update cancelled" : updErr);
         return 0;
     }
     Result r = AM_FinishCiaInstall(dl.cia);
     amExit();
-    if (R_FAILED(r)) { uiToast("The install did not finish"); return 0; }
+    if (R_FAILED(r)) { snprintf(updErr, sizeof(updErr), "Install did not finish (%08lX)", (unsigned long)r); uiToast(updErr); return 0; }
     updShow(100, "Updated!", "Start Aero Life again to play the new build");
     svcSleepThread(2500000000LL);
     return 1;
@@ -220,4 +231,3 @@ static void updCheck(int manual)
 }
 
 static void updMenu(void) { updCheck(1); uiBaseDirty = 1; uiDyn = 1; }
-static void updAutoCheck(void) { updCheck(0); uiBaseDirty = 1; uiDyn = 1; }

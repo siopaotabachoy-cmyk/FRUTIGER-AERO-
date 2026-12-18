@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aero Life - a Frutiger Aero life sim for the Nintendo 3DS</title>
+<meta name="description" content="Aero Life is a sunny, shiny Frutiger Aero life sim for the Nintendo 3DS. Decorate your house, shop at the mall, swim at the beach and hang out with friends online.">
+<style>
+  :root{
+    --navy:#0b3a78; --blue:#1a74e0; --sky:#7fd3ff; --aqua:#6fe9e0; --green:#7fdc3c; --deep-green:#2c9f3a;
+    --glass:rgba(255,255,255,.55); --glass-edge:rgba(255,255,255,.9);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; color:var(--navy);
+    font-family:"Segoe UI","Trebuchet MS",Frutiger,"Helvetica Neue",Arial,sans-serif;
+    background:linear-gradient(180deg,#5fc4ff 0%,#a8e6ff 38%,#d9f7ff 60%,#bff0a0 82%,#6cc04a 100%) fixed;
+    min-height:100vh; overflow-x:hidden;
+  }
+  /* floating bubbles */
+  .bubbles{position:fixed; inset:0; pointer-events:none; z-index:0; overflow:hidden}
+  .bubbles i{
+    position:absolute; bottom:-120px; border-radius:50%;
+    background:radial-gradient(circle at 30% 28%,rgba(255,255,255,.95),rgba(255,255,255,.25) 40%,rgba(160,230,255,.18) 70%,rgba(255,255,255,.5));
+    border:1px solid rgba(255,255,255,.8);
+    animation:rise linear infinite;
+  }
+  @keyframes rise{to{transform:translateY(-120vh) translateX(30px)}}
+  @media (prefers-reduced-motion:reduce){.bubbles i{animation:none;bottom:20%}}
+
+  header,main,footer{position:relative; z-index:1}
+  .wrap{max-width:980px; margin:0 auto; padding:0 20px}
+
+  nav{display:flex; justify-content:space-between; align-items:center; padding:18px 0}
+  nav b{font-size:1.2rem; letter-spacing:.5px}
+  nav a{color:var(--navy); text-decoration:none; font-weight:600; margin-left:18px}
+  nav a:hover{text-decoration:underline}
+
+  .hero{text-align:center; padding:40px 0 30px}
+  .hero h1{
+    margin:0; font-size:clamp(3rem,10vw,6.5rem); line-height:1; font-weight:800; letter-spacing:-1px;
+    background:linear-gradient(180deg,#ffffff 0%,#bfeaff 35%,#2c9bf0 60%,#0d63c8 100%);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+    filter:drop-shadow(0 3px 0 rgba(255,255,255,.8)) drop-shadow(0 8px 14px rgba(0,70,160,.35));
+  }
+  .hero p{font-size:1.25rem; max-width:620px; margin:16px auto 26px; text-shadow:0 1px 0 rgba(255,255,255,.8)}
+
+  .btn{
+    display:inline-block; padding:14px 30px; border-radius:999px; font-weight:700; font-size:1.05rem;
+    color:#fff; text-decoration:none; text-shadow:0 1px 2px rgba(0,0,0,.35);
+    border:2px solid rgba(255,255,255,.9); position:relative; margin:6px;
+    box-shadow:0 6px 14px rgba(0,60,140,.3), inset 0 -6px 12px rgba(0,0,0,.12);
+    transition:transform .15s, filter .15s;
+  }
+  .btn::before{content:""; position:absolute; left:8%; right:8%; top:3px; height:46%; border-radius:999px;
+    background:linear-gradient(rgba(255,255,255,.75),rgba(255,255,255,.1)); pointer-events:none}
+  .btn:hover{transform:translateY(-2px); filter:brightness(1.07)}
+  .btn.green{background:linear-gradient(#b4f56a,#2fa83d)}
+  .btn.blue{background:linear-gradient(#8fdcff,#1470e6)}
+  .btn.purple{background:linear-gradient(#c9b6ff,#6a44e0)}
+
+  .glass{
+    background:var(--glass); border:2px solid var(--glass-edge); border-radius:24px;
+    backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+    box-shadow:0 10px 30px rgba(0,80,160,.2), inset 0 2px 0 rgba(255,255,255,.8);
+    padding:28px;
+  }
+  section{margin:34px 0}
+  h2{margin:0 0 14px; font-size:2rem; text-shadow:0 2px 0 rgba(255,255,255,.8)}
+  .grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:18px}
+  .card h3{margin:6px 0 6px; font-size:1.2rem}
+  .card p{margin:0; line-height:1.5}
+  .icon{
+    width:54px; height:54px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:1.7rem;
+    background:radial-gradient(circle at 30% 25%,#fff,#aee8ff 55%,#4fb6f5); border:2px solid #fff;
+    box-shadow:0 4px 10px rgba(0,100,200,.3);
+  }
+  ol{line-height:1.7; padding-left:22px; margin:8px 0}
+  code{background:rgba(255,255,255,.75); border-radius:6px; padding:1px 6px}
+  table{width:100%; border-collapse:collapse}
+  th,td{text-align:left; padding:10px 8px; border-bottom:1px solid rgba(255,255,255,.9)}
+  th{font-size:.9rem; text-transform:uppercase; letter-spacing:.6px}
+  /* screenshots */
+  .shots{display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:18px; align-items:start}
+  .shot{margin:0; padding:10px; border-radius:20px; background:var(--glass); border:2px solid var(--glass-edge);
+    box-shadow:0 10px 24px rgba(0,80,160,.22), inset 0 2px 0 rgba(255,255,255,.8)}
+  .shot a{display:block; border-radius:12px; overflow:hidden; line-height:0}
+  .shot img{width:100%; height:auto; display:block; transition:transform .3s}
+  .shot a:hover img{transform:scale(1.04)}
+  .shot figcaption{padding:10px 6px 4px; font-weight:600; text-align:center}
+  .shot.wide{grid-column:1/-1}
+  .shot.wide img{max-height:520px; object-fit:cover}
+  .center{text-align:center}
+  footer{text-align:center; padding:30px 20px 50px; font-weight:600}
+  footer a{color:var(--navy)}
+  .note{font-size:.95rem; opacity:.85}
+</style>
+</head>
+<body>
+<div class="bubbles" aria-hidden="true"></div>
+
+<header class="wrap">
+  <nav>
+    <b>Aero Life</b>
+    <div>
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#online">Online</a>
+      <a href="#community">Discord</a>
+    </div>
+  </nav>
+
+  <div class="hero">
+    <h1>Aero Life</h1>
+    <p>A sunny, shiny Frutiger Aero life sim for the Nintendo 3DS. Make your character, decorate your house, and live your best bubbly life.</p>
+    <a class="btn purple" href="https://discord.gg/ez2xe4kQRn">Join the Discord</a>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section id="features">
+    <h2>What you can do</h2>
+    <div class="grid">
+      <div class="glass card"><div class="icon">🎀</div><h3>Make it you</h3><p>Customize your character and give them a name and a bio.</p></div>
+      <div class="glass card"><div class="icon">🏠</div><h3>Decorate your house</h3><p>Fill your room with furniture and pick from glossy Frutiger Aero wallpapers, from Apple Sunburst to the Aero Glass Hall.</p></div>
+      <div class="glass card"><div class="icon">🛍️</div><h3>Shop at the mall</h3><p>Spend your bubbles at the mall, and check out the little Bubble Car shop.</p></div>
+      <div class="glass card"><div class="icon">🏖️</div><h3>Explore</h3><p>Swim at the beach, ride around, and meet the characters wandering the world.</p></div>
+      <div class="glass card"><div class="icon">🎵</div><h3>Chill music</h3><p>Switch between background songs while you play.</p></div>
+      <div class="glass card"><div class="icon">🔄</div><h3>Updates in the game</h3><p>The game checks for new versions and can install them for you from the Settings screen.</p></div>
+    </div>
+  </section>
+
+  <section id="screenshots">
+    <h2>Screenshots</h2>
+    <div class="shots">
+      <figure class="shot wide"><a href="shot_camp.jpg"><img src="shot_camp.jpg" alt="Hang out at the camp" loading="lazy"></a><figcaption>Hang out at the camp</figcaption></figure>
+      <figure class="shot"><a href="shot_camp2.jpg"><img src="shot_camp2.jpg" alt="Logs, tents and a campfire" loading="lazy"></a><figcaption>Logs, tents and a campfire</figcaption></figure>
+      <figure class="shot"><a href="shot_ferris.jpg"><img src="shot_ferris.jpg" alt="A ferris wheel and a giant jellyfish" loading="lazy"></a><figcaption>A ferris wheel and a giant jellyfish</figcaption></figure>
+      <figure class="shot"><a href="shot_fountain.jpg"><img src="shot_fountain.jpg" alt="The plaza fountain" loading="lazy"></a><figcaption>The plaza fountain</figcaption></figure>
+      <figure class="shot"><a href="shot_aquarium.jpg"><img src="shot_aquarium.jpg" alt="A stage with a big aquarium screen" loading="lazy"></a><figcaption>A stage with a big aquarium screen</figcaption></figure>
+      <figure class="shot"><a href="shot_gate.jpg"><img src="shot_gate.jpg" alt="A glass gate with a sky view" loading="lazy"></a><figcaption>A glass gate with a sky view</figcaption></figure>
+      <figure class="shot"><a href="shot_beach.jpg"><img src="shot_beach.jpg" alt="The beach, with a waterfall and a rainbow" loading="lazy"></a><figcaption>The beach, with a waterfall and a rainbow</figcaption></figure>
+      <figure class="shot"><a href="shot_boardwalk.jpg"><img src="shot_boardwalk.jpg" alt="The boardwalk by the lagoon" loading="lazy"></a><figcaption>The boardwalk by the lagoon</figcaption></figure>
+      <figure class="shot"><a href="shot_menu.jpg"><img src="shot_menu.jpg" alt="Shop, daily gift, music and auto-run on the touch screen" loading="lazy"></a><figcaption>Shop, daily gift, music and auto-run on the touch screen</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="online">
+    <h2>Play with friends</h2>
+    <div class="glass">
+      <p>Visit friends nearby with wireless play, or go online over Wi-Fi. There are three online rooms:</p>
+      <table>
+        <tr><th>Room</th><th>What it is</th></tr>
+        <tr><td><b>Public</b></td><td>A grass field with a camp. Rooms of 4.</td></tr>
+        <tr><td><b>Friends Camp</b></td><td>A private room with an account, an invite code and open-mic voice chat.</td></tr>
+        <tr><td><b>Donate Me</b></td><td>A grass field with 4 booths. Open one with your own sign, or give bubbles to someone else's booth.</td></tr>
+      </table>
+      <p class="note">You can add friends, send them messages, gift bubbles and visit their houses.</p>
+    </div>
+  </section>
+
+  <section id="community">
+    <h2>Join the community</h2>
+    <div class="glass center">
+      <p>Chat with other players, share your house, and hear about new updates first.</p>
+      <a class="btn purple" href="https://discord.gg/ez2xe4kQRn">Join the Discord server</a>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  Made by mhycakes &nbsp;·&nbsp; <a href="https://github.com/siopaotabachoy-cmyk/FRUTIGER-AERO-">Source on GitHub</a>
+  <br><span class="note">Aero Life is a fan-made homebrew game. It is not made by or connected to Nintendo.</span>
+</footer>
+
+<script>
+  // a few drifting bubbles
+  (function(){
+    var box=document.querySelector('.bubbles'), n=18;
+    for(var i=0;i<n;i++){
+      var b=document.createElement('i'), s=14+Math.random()*60;
+      b.style.width=b.style.height=s+'px';
+      b.style.left=(Math.random()*100)+'%';
+      b.style.animationDuration=(12+Math.random()*18)+'s';
+      b.style.animationDelay=(-Math.random()*30)+'s';
+      b.style.opacity=.5+Math.random()*.5;
+      box.appendChild(b);
+    }
+  })();
+</script>
+</body>
+</html>
